@@ -27,9 +27,18 @@ public sealed class SnipOverlayForm : Form
         public readonly List<Point> Points = [];
         public Point Start;
         public Point End;
+        private Point[]? _arr; // Points 的数组副本缓存 (画笔每帧都要数组, 避免反复 ToArray)
         public Annotation(AnnotKind kind, Color color, Point start)
         {
             Kind = kind; Color = color; Start = start; End = start;
+        }
+
+        /// <summary>取 Points 的数组形式; 只在点数变化时重建副本</summary>
+        public Point[] PointArray()
+        {
+            if (_arr is null || _arr.Length != Points.Count)
+                _arr = Points.ToArray();
+            return _arr;
         }
     }
 
@@ -46,6 +55,31 @@ public sealed class SnipOverlayForm : Form
     {
         (0, 0), (1, ToolBtnW + Gap), (2, 2 * (ToolBtnW + Gap)),
     };
+
+    // ===== 绘图资源 (每帧复用, 遮罩重绘时不再反复分配 GDI 对象) =====
+    private static readonly Font UiFont = new("Microsoft YaHei UI", 9f);
+    private static readonly Font HintFont = new("Microsoft YaHei UI", 10f);
+    private static readonly SolidBrush DimBrush = new(Color.FromArgb(60, 0, 0, 0));
+    private static readonly Pen SelOuterPen = new(Color.White, 2f);
+    private static readonly Pen SelInnerPen = new(Color.FromArgb(255, 33, 150, 243), 2f);
+    private static readonly SolidBrush SizeLabelBrush = new(Color.FromArgb(210, 33, 150, 243));
+    private static readonly SolidBrush HintBgBrush = new(Color.FromArgb(190, 30, 30, 30));
+    private static readonly SolidBrush BarBgBrush = new(Color.FromArgb(235, 30, 33, 38));
+    private static readonly Pen BarBorderPen = new(Color.FromArgb(255, 70, 74, 82), 1f);
+    private static readonly SolidBrush ToolSelectedBrush = new(Color.FromArgb(28, 74, 128));
+    private static readonly SolidBrush ToolIdleBrush = new(Color.FromArgb(50, 54, 62));
+    private static readonly Pen ToolSelectedPen = new(Color.FromArgb(255, 33, 150, 243), 1.4f);
+    private static readonly Pen SeparatorPen = new(Color.FromArgb(255, 60, 64, 72), 1f);
+    private static readonly Pen ColorSelectedPen = new(Color.White, 2f);
+    private static readonly Pen ColorIdlePen = new(Color.FromArgb(100, 120, 120, 120), 1f);
+    private static readonly SolidBrush UndoBgBrush = new(Color.FromArgb(50, 54, 62));
+    private static readonly SolidBrush PaletteSwatchBrush = new(Color.Red); // 逐个颜色块复用, 画前 SetColor
+
+    // 标注画笔缓存: 一条标注一帧一个 Pen 太浪费, 按颜色复用 (宽度对本窗体是常量)
+    private readonly Dictionary<Color, Pen> _annotPens = new();
+    // 箭头三角填充也按颜色复用 (同上, 避免每帧分配)
+    private readonly Dictionary<Color, SolidBrush> _annotBrushes = new();
+
     private static int ColorLeft(int i) => 3 * (ToolBtnW + Gap) + Gap + i * (ColorBtnSize + Gap);
     private static int UndoLeft => 3 * (ToolBtnW + Gap) + Gap + Palette.Length * (ColorBtnSize + Gap) + Gap;
     private static int BarWidth => UndoLeft + UndoBtnW + BarPad;
@@ -142,11 +176,21 @@ public sealed class SnipOverlayForm : Form
         {
             float sf = ScaleFactor;
 
-            // 选区外半透明遮罩
-            using (var dim = new SolidBrush(Color.FromArgb(60, 0, 0, 0)))
-                g.FillRectangle(dim, ClientRectangle);
-            // 把选区原样画回 (去除遮罩)
-            g.DrawImage(_screen, sel, new RectangleF(sel.X * sf, sel.Y * sf, sel.Width * sf, sel.Height * sf), GraphicsUnit.Pixel);
+            // 选区外遮罩: 只填上/下/左/右四块。底图已经画过整屏, 选区保持原样即可,
+            // 省下"整屏填充 + 把选区再重采样画回"的开销 (4K 屏上这一步最贵)
+            var cs = ClientSize;
+            int top = Math.Clamp(sel.Top, 0, cs.Height);
+            int bottom = Math.Clamp(sel.Bottom, 0, cs.Height);
+            int left = Math.Clamp(sel.Left, 0, cs.Width);
+            int right = Math.Clamp(sel.Right, 0, cs.Width);
+            if (top > 0)
+                g.FillRectangle(DimBrush, 0, 0, cs.Width, top);
+            if (bottom < cs.Height)
+                g.FillRectangle(DimBrush, 0, bottom, cs.Width, cs.Height - bottom);
+            if (left > 0 && bottom > top)
+                g.FillRectangle(DimBrush, 0, top, left, bottom - top);
+            if (right < cs.Width && bottom > top)
+                g.FillRectangle(DimBrush, right, top, cs.Width - right, bottom - top);
 
             // 标注: 限制在选区内绘制, 先画已完成的, 再画正在拖动的
             g.SetClip(sel);
@@ -157,34 +201,28 @@ public sealed class SnipOverlayForm : Form
             g.ResetClip();
 
             // 边框 + 尺寸标签
-            using (var pen = new Pen(Color.White, 2f))
-                g.DrawRectangle(pen, sel);
-            using (var pen2 = new Pen(Color.FromArgb(255, 33, 150, 243), 2f))
-                g.DrawRectangle(pen2, new Rectangle(sel.X + 1, sel.Y + 1, Math.Max(0, sel.Width - 2), Math.Max(0, sel.Height - 2)));
+            g.DrawRectangle(SelOuterPen, sel);
+            g.DrawRectangle(SelInnerPen, new Rectangle(sel.X + 1, sel.Y + 1, Math.Max(0, sel.Width - 2), Math.Max(0, sel.Height - 2)));
 
             string label = $"{(int)Math.Round(sel.Width * sf)} \u00d7 {(int)Math.Round(sel.Height * sf)}";
-            using var font = new Font("Microsoft YaHei UI", 9f);
-            Size ts = TextRenderer.MeasureText(label, font);
+            Size ts = TextRenderer.MeasureText(label, UiFont);
             float ly = sel.Top - ts.Height - 8;
             if (ly < 0) ly = sel.Top + 4;
-            using var bg = new SolidBrush(Color.FromArgb(210, 33, 150, 243));
-            g.FillRectangle(bg, sel.Left + 4, ly, ts.Width + 10, ts.Height + 6);
-            TextRenderer.DrawText(g, label, font, new Point((int)(sel.Left + 9), (int)(ly + 3)), Color.White);
+            g.FillRectangle(SizeLabelBrush, sel.Left + 4, ly, ts.Width + 10, ts.Height + 6);
+            TextRenderer.DrawText(g, label, UiFont, new Point((int)(sel.Left + 9), (int)(ly + 3)), Color.White);
 
             DrawToolbar(g);
         }
         else
         {
             // 未框选时底部提示
-            using var font = new Font("Microsoft YaHei UI", 10f);
             string hint = _useOcr
                 ? "\u62d6\u62fd\u9009\u62e9\u533a\u57df  \u00b7  \u753b\u7b14/\u65b9\u6846/\u7bad\u5934/\u9a6c\u8d5b\u514b\u6807\u6ce8  \u00b7  \u53cc\u51fb/\u56de\u8f66 \u786e\u8ba4  \u00b7  Esc \u53d6\u6d88"
                 : "\u62d6\u62fd\u9009\u62e9\u533a\u57df  \u00b7  \u753b\u7b14/\u65b9\u6846/\u7bad\u5934/\u9a6c\u8d5b\u514b\u6807\u6ce8  \u00b7  \u53cc\u51fb \u786e\u8ba4\u590d\u5236\u56fe\u7247  \u00b7  Esc \u53d6\u6d88";
-            Size ts = TextRenderer.MeasureText(hint, font);
+            Size ts = TextRenderer.MeasureText(hint, HintFont);
             Point pt = new((ClientSize.Width - ts.Width) / 2, ClientSize.Height - ts.Height - 18);
-            using var bg = new SolidBrush(Color.FromArgb(190, 30, 30, 30));
-            g.FillRectangle(bg, pt.X - 12, pt.Y - 4, ts.Width + 24, ts.Height + 8);
-            TextRenderer.DrawText(g, hint, font, pt, Color.White);
+            g.FillRectangle(HintBgBrush, pt.X - 12, pt.Y - 4, ts.Width + 24, ts.Height + 8);
+            TextRenderer.DrawText(g, hint, HintFont, pt, Color.White);
         }
     }
 
@@ -193,52 +231,44 @@ public sealed class SnipOverlayForm : Form
     {
         var bar = BarRect;
         using var path = RoundedRect(bar, 8);
-        using (var bg = new SolidBrush(Color.FromArgb(235, 30, 33, 38)))
-            g.FillPath(bg, path);
-        using (var border = new Pen(Color.FromArgb(255, 70, 74, 82), 1f))
-            g.DrawPath(border, path);
+        g.FillPath(BarBgBrush, path);
+        g.DrawPath(BarBorderPen, path);
 
-        using var font = new Font("Microsoft YaHei UI", 9f);
         foreach (var (kind, left) in ToolLayout)
         {
             var r = ToolBtnRect((AnnotKind)kind);
             bool selected = _tool == (AnnotKind)kind;
-            using var br = new SolidBrush(selected ? Color.FromArgb(28, 74, 128) : Color.FromArgb(50, 54, 62));
-            g.FillPath(br, RoundedRect(r, 5));
+            var toolPath = RoundedRect(r, 5);
+            g.FillPath(selected ? ToolSelectedBrush : ToolIdleBrush, toolPath);
             if (selected)
-                using (var pen = new Pen(Color.FromArgb(255, 33, 150, 243), 1.4f))
-                    g.DrawPath(pen, RoundedRect(r, 5));
+                g.DrawPath(ToolSelectedPen, toolPath);
+            toolPath.Dispose();
             string label = $"{ToolGlyphs[kind]}  {ToolNames[kind]}";
-            Size ts = TextRenderer.MeasureText(label, font);
-            TextRenderer.DrawText(g, label, font, new Point(r.X + (r.Width - ts.Width) / 2, r.Y + (r.Height - ts.Height) / 2), Color.FromArgb(226, 230, 236));
+            Size ts = TextRenderer.MeasureText(label, UiFont);
+            TextRenderer.DrawText(g, label, UiFont, new Point(r.X + (r.Width - ts.Width) / 2, r.Y + (r.Height - ts.Height) / 2), Color.FromArgb(226, 230, 236));
         }
 
         // 工具按钮与颜色块之间的竖分隔线
-        using (var sep = new Pen(Color.FromArgb(255, 60, 64, 72), 1f))
-        {
-            int sx = bar.X + BarPad + 3 * (ToolBtnW + Gap) + Gap / 2;
-            g.DrawLine(sep, sx, bar.Y + 8, sx, bar.Y + bar.Height - 8);
-        }
+        int sepX = bar.X + BarPad + 3 * (ToolBtnW + Gap) + Gap / 2;
+        g.DrawLine(SeparatorPen, sepX, bar.Y + 8, sepX, bar.Y + bar.Height - 8);
 
         for (int i = 0; i < Palette.Length; i++)
         {
             var r = ColorRect(i);
-            using (var br = new SolidBrush(Palette[i]))
-                g.FillRectangle(br, r);
+            PaletteSwatchBrush.Color = Palette[i];
+            g.FillRectangle(PaletteSwatchBrush, r);
             if (i == _colorIdx)
-                using (var pen = new Pen(Color.White, 2f))
-                    g.DrawRectangle(pen, r);
+                g.DrawRectangle(ColorSelectedPen, r);
             else
-                using (var pen = new Pen(Color.FromArgb(100, 120, 120, 120), 1f))
-                    g.DrawRectangle(pen, r);
+                g.DrawRectangle(ColorIdlePen, r);
         }
 
         var ur = UndoRect();
-        using (var br = new SolidBrush(Color.FromArgb(50, 54, 62)))
-            g.FillPath(br, RoundedRect(ur, 5));
+        using (var undoPath = RoundedRect(ur, 5))
+            g.FillPath(UndoBgBrush, undoPath);
         string uLabel = "\u21a9 撤销";
-        Size uts = TextRenderer.MeasureText(uLabel, font);
-        TextRenderer.DrawText(g, uLabel, font, new Point(ur.X + (ur.Width - uts.Width) / 2, ur.Y + (ur.Height - uts.Height) / 2), Color.FromArgb(226, 230, 236));
+        Size uts = TextRenderer.MeasureText(uLabel, UiFont);
+        TextRenderer.DrawText(g, uLabel, UiFont, new Point(ur.X + (ur.Width - uts.Width) / 2, ur.Y + (ur.Height - uts.Height) / 2), Color.FromArgb(226, 230, 236));
     }
 
     private static GraphicsPath RoundedRect(Rectangle r, int radius)
@@ -255,33 +285,50 @@ public sealed class SnipOverlayForm : Form
 
     // ===== 标注绘制 (客户区坐标, 线宽按物理像素换算) =====
 
+    /// <summary>按颜色复用标注画笔: 宽度对本窗体是常量, 不必每帧每条标注都新建 Pen</summary>
+    private Pen AnnotPen(Color color)
+    {
+        if (!_annotPens.TryGetValue(color, out var pen))
+        {
+            pen = new Pen(color, 3f / ScaleFactor)
+            { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+            _annotPens[color] = pen;
+        }
+        return pen;
+    }
+
     private void DrawAnnotation(Graphics g, Annotation a, float sf)
     {
+        var pen = AnnotPen(a.Color);
+        var fill = AnnotBrush(a.Color);
         switch (a.Kind)
         {
             case AnnotKind.Brush:
                 if (a.Points.Count >= 2)
-                {
-                    using var pen = new Pen(a.Color, 3f / sf)
-                    { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
-                    g.DrawLines(pen, a.Points.ToArray());
-                }
+                    g.DrawLines(pen, a.PointArray());
                 break;
             case AnnotKind.Rect:
-            {
-                var r = RectFromPoints(a.Start, a.End);
-                using var pen = new Pen(a.Color, 3f / sf);
-                g.DrawRectangle(pen, r);
+                g.DrawRectangle(pen, RectFromPoints(a.Start, a.End));
                 break;
-            }
             case AnnotKind.Arrow:
-                DrawArrow(g, a.Start, a.End, a.Color, 3f / sf, 14f / sf);
+                DrawArrow(g, a.Start, a.End, pen, fill, 14f / sf);
                 break;
         }
     }
 
+    /// <summary>箭头填充按颜色复用</summary>
+    private SolidBrush AnnotBrush(Color color)
+    {
+        if (!_annotBrushes.TryGetValue(color, out var brush))
+        {
+            brush = new SolidBrush(color);
+            _annotBrushes[color] = brush;
+        }
+        return brush;
+    }
+
     // 箭头: 主线缩短 0.6L 避免穿出箭头, 箭头为 30 度张角等腰三角形
-    private static void DrawArrow(Graphics g, Point a, Point b, Color color, float width, float headLen)
+    private static void DrawArrow(Graphics g, Point a, Point b, Pen pen, SolidBrush fill, float headLen)
     {
         float dx = b.X - a.X, dy = b.Y - a.Y;
         float len = (float)Math.Sqrt(dx * dx + dy * dy);
@@ -293,12 +340,10 @@ public sealed class SnipOverlayForm : Form
         var lineEnd = new PointF(b.X - ux * L, b.Y - uy * L);
         var h1 = new PointF(b.X - (ux * ca - uy * sa) * L, b.Y - (uy * ca + ux * sa) * L);
         var h2 = new PointF(b.X - (ux * ca + uy * sa) * L, b.Y - (uy * ca - ux * sa) * L);
-        using (var pen = new Pen(color, width) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-            g.DrawLine(pen, a, lineEnd);
+        g.DrawLine(pen, a, lineEnd);
         using var path = new GraphicsPath();
         path.AddPolygon(new[] { tip, h1, h2 });
-        using (var brush = new SolidBrush(color))
-            g.FillPath(brush, path);
+        g.FillPath(fill, path);
     }
 
     // 撤销: 优先丢弃当前笔, 否则移除最后一笔
@@ -497,15 +542,12 @@ public sealed class SnipOverlayForm : Form
         }
         else
         {
-            try
-            {
-                Clipboard.SetImage(crop);
-            }
-            catch
-            {
-                // 剪贴板被占用时忽略
-            }
+            // SetImage 内部会复制一份数据, 之后释放 crop 是安全的; 失败必须告诉用户, 不能默默丢图
+            bool copied = ClipboardGuard.TrySetImage(crop);
             crop.Dispose();
+            if (!copied)
+                MessageBox.Show("剪贴板被其他程序占用, 图片没有复制成功。请关掉占用剪贴板的程序后再截一次。",
+                    "SnipasteOCR", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -547,7 +589,9 @@ public sealed class SnipOverlayForm : Form
                     var a2 = new PointF((float)(a.End.X * sf - physical.X), (float)(a.End.Y * sf - physical.Y));
                     var ia1 = new Point((int)a1.X, (int)a1.Y);
                     var ia2 = new Point((int)a2.X, (int)a2.Y);
-                    DrawArrow(g, ia1, ia2, a.Color, 3f, 14f);
+                    using var pen = new Pen(a.Color, 3f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                    using var fill = new SolidBrush(a.Color);
+                    DrawArrow(g, ia1, ia2, pen, fill, 14f);
                     break;
                 }
             }
@@ -557,7 +601,22 @@ public sealed class SnipOverlayForm : Form
     /// <summary>释放全屏位图</summary>
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        foreach (var pen in _annotPens.Values) pen.Dispose();
+        foreach (var brush in _annotBrushes.Values) brush.Dispose();
+        _annotPens.Clear();
+        _annotBrushes.Clear();
         _screen.Dispose();
         base.OnFormClosed(e);
+    }
+
+    /// <summary>DPI 变化会改变 ScaleFactor, 缓存画笔的线宽要重建, 否则标注粗细会跟着错</summary>
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        foreach (var pen in _annotPens.Values) pen.Dispose();
+        _annotPens.Clear();
+        foreach (var brush in _annotBrushes.Values) brush.Dispose();
+        _annotBrushes.Clear();
+        Invalidate();
     }
 }

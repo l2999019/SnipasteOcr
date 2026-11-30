@@ -93,6 +93,20 @@ public static class User32
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    // winuser.h: QS_KEY|QS_MOUSEMOVE|QS_MOUSEBUTTON|QS_POSTMESSAGE|QS_TIMER|QS_PAINT|QS_SENDCHANGE
+    public const uint QS_ALLINPUT = 0x007F;
+    // winbase.h: MWMO_INPUTAVAILABLE = 队列里已有消息时立即返回, 不会漏消息
+    public const uint MWMO_INPUTAVAILABLE = 0x0004;
+    public const uint INFINITE = 0xFFFFFFFF;
+
+    /// <summary>
+    /// 阻塞等待"句柄信号"或"消息队列有新消息"; nCount=0 时就是纯粹等消息。
+    /// 用它替代 PeekMessage + Sleep 的空转, 托盘常驻时不占 CPU
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint MsgWaitForMultipleObjectsEx(uint nCount, IntPtr pHandles, uint dwMilliseconds, uint dwWakeMask, uint dwFlags);
+
     /// <summary>查询虚拟键状态 (高位 0x8000 = 当前按下); 用于 WndProc 兜底判断 Ctrl</summary>
     [DllImport("user32.dll")]
     public static extern short GetKeyState(int nVirtKey);

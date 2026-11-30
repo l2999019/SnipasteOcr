@@ -18,6 +18,8 @@ public sealed class OcrResultForm : Form
     private readonly HashSet<int> _selected = [];
     private int _hover = -1;
     private CancellationTokenSource? _cts;
+    // 订阅全局 OCR 引擎的状态事件用的处理器, 关窗时必须退订 (引擎是常驻单例)
+    private Action<string>? _onEngineStatus;
     private bool _ocrDone;
     private bool _draggingMove; // 按住空白处拖动移动窗口
     private Point _dragStartScreen; // 按下时的鼠标屏幕坐标
@@ -31,6 +33,20 @@ public sealed class OcrResultForm : Form
     private Point _dragAnchorClient;                     // 拖选起点 (客户端坐标)
     private (int Line, int Start, int End)? _partial;    // 行内选中范围 [Start, End)
     private float[][] _lineCumW = [];                    // 每行字符累计宽度权重
+    // 拖选时离检测框左右边缘多近就算"贴到行首/行尾" (屏幕像素, 会按缩放换算)
+    private const float EdgeSnapPx = 3f;
+
+    // ===== 绘图资源 (每帧复用, 避免 Paint/MouseMove 里反复分配 GDI 对象) =====
+    private static readonly Font StatusFont = new("Microsoft YaHei UI", 9f);
+    private static readonly SolidBrush ImageBgBrush = new(Color.FromArgb(255, 38, 41, 47));
+    private static readonly Pen ImageBorderPen = new(Color.FromArgb(255, 70, 74, 82));
+    private static readonly SolidBrush StatusBgBrush = new(Color.FromArgb(190, 30, 33, 38));
+    private static readonly SolidBrush SelBrush = new(Color.FromArgb(90, 33, 150, 243));
+    private static readonly Pen SelPen = new(Color.FromArgb(255, 33, 150, 243), 2f);
+    private static readonly SolidBrush StrongSelBrush = new(Color.FromArgb(160, 33, 150, 243));
+    private static readonly Pen StrongSelPen = new(Color.FromArgb(255, 33, 150, 243), 1.4f);
+    private static readonly Pen HoverPen = new(Color.FromArgb(255, 255, 193, 7), 1.6f) { DashStyle = DashStyle.Dash };
+    private static readonly Pen IdlePen = new(Color.FromArgb(160, 33, 150, 243), 1.2f);
 
     private readonly ToolStrip _toolStrip = new();
     private readonly ToolStripButton _zoomOut = new();
@@ -70,14 +86,22 @@ public sealed class OcrResultForm : Form
         UpdateZoomLabel();
         SetStatus("正在识别\u2026");
 
-        OcrService.Instance.StatusChanged += s =>
-        {
-            if (IsHandleCreated)
-                try { BeginInvoke(() => SetStatus(s)); }
-                catch (ObjectDisposedException) { }
-        };
+        // 引擎状态可能从后台线程推送; 保存委托引用, 关窗时退订,
+        // 否则单例会一直持有本窗体 (多个结果窗还会互相刷状态栏)
+        _onEngineStatus = OnEngineStatus;
+        OcrService.Instance.StatusChanged += _onEngineStatus;
 
         Shown += (_, _) => StartOcr();
+    }
+
+    /// <summary>引擎状态回调: 切回 UI 线程刷新状态栏; 窗口正在关闭时静默忽略</summary>
+    private void OnEngineStatus(string text)
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try { BeginInvoke(() => SetStatus(text)); }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { } // 句柄在检查后瞬间销毁
     }
 
     /// <summary>构建工具栏: 缩放 / 全选 / 复制 / 保存 / 关闭</summary>
@@ -151,11 +175,21 @@ public sealed class OcrResultForm : Form
         return Math.Min(1f, Math.Min(availW / _src.Width, availH / _src.Height));
     }
 
-    // _src 为物理像素, 客户区/鼠标坐标为逻辑像素, 1:1 显示需按 DPI 换算
-    private static float DpiFactor()
+    // 系统 DPI 比例, 只查询一次; 窗口句柄创建前 DeviceDpi 仍为 0 时用它兜底
+    private static readonly float _systemDpiFactor = QuerySystemDpiFactor();
+
+    private static float QuerySystemDpiFactor()
     {
         using var g = Graphics.FromHwnd(IntPtr.Zero);
         return g.DpiX / 96f;
+    }
+
+    // _src 为物理像素, 客户区/鼠标坐标为逻辑像素, 1:1 显示需按 DPI 换算
+    // PerMonitorV2 下优先读窗口自身 DPI (属性读取, 零分配), 每帧/每次鼠标移动调用都不再建 Graphics
+    private float DpiFactor()
+    {
+        int dpi = DeviceDpi;
+        return dpi > 0 ? dpi / 96f : _systemDpiFactor;
     }
 
     // 初始窗口尺寸: 图片 1:1 (逻辑像素) + 工具栏; 超出屏幕工作区时按比例收缩
@@ -268,10 +302,8 @@ public sealed class OcrResultForm : Form
         float dpi = DpiFactor();
         var ir = ImageRect();
         var cr = new RectangleF(ir.X / dpi, ir.Y / dpi, ir.Width / dpi, ir.Height / dpi);
-        using (var br = new SolidBrush(Color.FromArgb(255, 38, 41, 47)))
-            g.FillRectangle(br, cr);
-        using (var pen = new Pen(Color.FromArgb(255, 70, 74, 82)))
-            g.DrawRectangle(pen, cr.X - 0.5f, cr.Y - 0.5f, cr.Width + 1f, cr.Height + 1f);
+        g.FillRectangle(ImageBgBrush, cr);
+        g.DrawRectangle(ImageBorderPen, cr.X - 0.5f, cr.Y - 0.5f, cr.Width + 1f, cr.Height + 1f);
 
         if (_scale >= 0.95f)
         {
@@ -286,11 +318,6 @@ public sealed class OcrResultForm : Form
 
         if (_ocrDone)
         {
-            using var selBrush = new SolidBrush(Color.FromArgb(90, 33, 150, 243));
-            using var selPen = new Pen(Color.FromArgb(255, 33, 150, 243), 2f); 
-            using var hoverPen = new Pen(Color.FromArgb(255, 255, 193, 7), 1.6f) { DashStyle = DashStyle.Dash };
-            using var idlePen = new Pen(Color.FromArgb(160, 33, 150, 243), 1.2f);
-
             for (int i = 0; i < _lines.Length; i++)
             {
                 if (string.IsNullOrEmpty(_lines[i].Text))
@@ -302,22 +329,20 @@ public sealed class OcrResultForm : Form
 
                 if (selected)
                 {
-                    g.FillPolygon(selBrush, pts);
-                    g.DrawPolygon(selPen, pts);
+                    g.FillPolygon(SelBrush, pts);
+                    g.DrawPolygon(SelPen, pts);
                     // 部分选中: 再高亮行内的字符范围
                     if (_partial is { } p && p.Line == i)
                     {
-                        using var strongBrush = new SolidBrush(Color.FromArgb(160, 33, 150, 243));
-                        using var strongPen = new Pen(Color.FromArgb(255, 33, 150, 243), 1.4f);
                         var cp = CharRangePoints(i, p.Start, p.End);
-                        g.FillPolygon(strongBrush, cp);
-                        g.DrawPolygon(strongPen, cp);
+                        g.FillPolygon(StrongSelBrush, cp);
+                        g.DrawPolygon(StrongSelPen, cp);
                     }
                 }
                 else if (hover)
-                    g.DrawPolygon(hoverPen, pts);
+                    g.DrawPolygon(HoverPen, pts);
                 else
-                    g.DrawPolygon(idlePen, pts);
+                    g.DrawPolygon(IdlePen, pts);
             }
         }
         DrawStatus(g);
@@ -330,16 +355,14 @@ public sealed class OcrResultForm : Form
     {
         if (string.IsNullOrEmpty(_statusText))
             return;
-        using var font = new Font("Microsoft YaHei UI", 9f);
-        Size ts = TextRenderer.MeasureText(_statusText, font);
+        Size ts = TextRenderer.MeasureText(_statusText, StatusFont);
         int padX = 10, padY = 4;
         int bw = ts.Width + padX * 2, bh = ts.Height + padY * 2;
         int bx = ClientSize.Width - bw - 8;
         int by = ClientSize.Height - bh - 8;
         if (bx < 4) bx = 4;
-        using var bg = new SolidBrush(Color.FromArgb(190, 30, 33, 38));
-        g.FillRectangle(bg, bx, by, bw, bh);
-        TextRenderer.DrawText(g, _statusText, font, new Point(bx + padX, by + padY), Color.FromArgb(226, 230, 236), Color.FromArgb(190, 30, 33, 38), TextFormatFlags.EndEllipsis);
+        g.FillRectangle(StatusBgBrush, bx, by, bw, bh);
+        TextRenderer.DrawText(g, _statusText, StatusFont, new Point(bx + padX, by + padY), Color.FromArgb(226, 230, 236), Color.FromArgb(190, 30, 33, 38), TextFormatFlags.EndEllipsis);
     }
 
     private void SetStatus(string text)
@@ -434,8 +457,10 @@ public sealed class OcrResultForm : Form
         if (_lines[line].AppliedRotationDegrees == 180)
             u = 1f - u; // 180 度旋转时文字方向与框顶边相反
         float target = u * cum[cum.Length - 1];
+        // cum 有 Length+1 项 (含末尾的总宽度), 遍历到最后一项才能表示"行尾之后"这个插入点,
+        // 否则返回值最多是 Length-1, 拖选整行会稳定少掉最后一个字符
         int idx = 0;
-        for (int k = 0; k < cum.Length - 1; k++)
+        for (int k = 0; k < cum.Length; k++)
             if (cum[k] <= target) idx = k;
         return idx;
     }
@@ -534,7 +559,11 @@ public sealed class OcrResultForm : Form
                 // 拖选: 更新当前行内的字符范围
                 if (_dragLine >= 0)
                 {
-                    if (!IsInBox(_lines[_dragLine].Box, (e.X * DpiFactor() - ImageRect().X) / _scale, (e.Y * DpiFactor() - ImageRect().Y) / _scale))
+                    // 图片矩形与 DPI 比例每次移动只取一次 (原来一个表达式里重复算了好几遍)
+                    var ir = ImageRect();
+                    float dpi = DpiFactor();
+                    float imgX = (e.X * dpi - ir.X) / _scale, imgY = (e.Y * dpi - ir.Y) / _scale;
+                    if (!IsInBox(_lines[_dragLine].Box, imgX, imgY))
                     {
                         _charDrag = false; // 拖出文本块结束拖选
                         return;
@@ -543,19 +572,22 @@ public sealed class OcrResultForm : Form
                         _charDragMoved = true;
                     if (_charDragMoved)
                     {
-                        var ir = ImageRect();
-                        float dpi = DpiFactor();
-                        int cur = CharIndexAt(_dragLine, (e.X * dpi - ir.X) / _scale, (e.Y * dpi - ir.Y) / _scale);
+                        var box = _lines[_dragLine].Box;
                         string t = _lines[_dragLine].Text;
+                        int cur = CharIndexAt(_dragLine, imgX, imgY);
+                        // 检测框右边缘就是最后一个字的右边界, 而射线法把边界上的点算作框外,
+                        // 于是"最后一个字之后"这个插入点永远落在框内取不到 (拖选整行会少最后一个字)。
+                        // 所以拖到左右边缘附近时直接贴到行尾/行首; 阈值按缩放折算, 保证屏幕上手感一致
+                        float left = Math.Min(Math.Min(box.X1, box.X2), Math.Min(box.X3, box.X4));
+                        float right = Math.Max(Math.Max(box.X1, box.X2), Math.Max(box.X3, box.X4));
+                        float snap = EdgeSnapPx / Math.Max(_scale, 0.01f);
+                        bool flipped = _lines[_dragLine].AppliedRotationDegrees == 180; // 180 度行: 文字方向与 x 轴相反
+                        if (imgX > right - snap)
+                            cur = flipped ? 0 : t.Length;
+                        else if (imgX < left + snap)
+                            cur = flipped ? t.Length : 0;
                         int a = _dragAnchorChar, b = cur;
                         _partial = (_dragLine, Math.Min(a, b), Math.Max(a, b));
-                        // 拖到块边缘时, 选区自动贴到行首/行尾
-                        var box = _lines[_dragLine].Box;
-                        float ix = (e.X * dpi - ir.X) / _scale;
-                        if (cur == 0 && ix < Math.Min(Math.Min(box.X1, box.X2), Math.Min(box.X3, box.X4)) - 2f)
-                            _partial = (_dragLine, 0, Math.Min(a, t.Length));
-                        if (cur == t.Length && ix > Math.Max(Math.Max(box.X1, box.X2), Math.Max(box.X3, box.X4)) + 2f)
-                            _partial = (_dragLine, Math.Max(a, 0), t.Length);
                         Invalidate();
                     }
                 }
@@ -778,15 +810,10 @@ public sealed class OcrResultForm : Form
                 SetStatus("没有可复制的文本");
             return;
         }
-        try
-        {
-            Clipboard.SetText(text);
+        if (ClipboardGuard.TrySetText(text))
             SetStatus($"已复制 {text.Length} 字符");
-        }
-        catch
-        {
-            SetStatus("复制失败 (剪贴板被占用?)");
-        }
+        else
+            SetStatus("复制失败: 剪贴板被其他程序占用, 请重试");
     }
 
     /// <summary>保存原图为 PNG</summary>
@@ -835,9 +862,9 @@ public sealed class OcrResultForm : Form
             try
             {
                 var result = service.Recognize(pixels, w, h, stride, token);
-                if (token.IsCancellationRequested || !this.IsHandleCreated)
+                if (token.IsCancellationRequested)
                     return;
-                this.BeginInvoke(() =>
+                SafeBeginInvoke(() =>
                 {
                     if (token.IsCancellationRequested)
                         return;
@@ -857,22 +884,42 @@ public sealed class OcrResultForm : Form
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                if (!this.IsHandleCreated)
-                    return;
-                this.BeginInvoke(() =>
+                SafeBeginInvoke(() =>
                 {
                     SetStatus("识别失败: " + ex.Message);
                     _ocrDone = true;
                 });
             }
+            finally
+            {
+                // 全幅 BGRA 快照可达数十 MB, 推理一结束就放开引用让 GC 能回收
+                pixels = null;
+            }
         });
+    }
+
+    /// <summary>向 UI 线程投递回调; 窗口在检查与投递之间关闭时静默丢弃, 不让后台任务抛未观察异常</summary>
+    private void SafeBeginInvoke(Action action)
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try { BeginInvoke(action); }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     /// <summary>取消 OCR 任务并释放位图</summary>
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        // 引擎是常驻单例: 不退订的话它会一直持有本窗体, 多个结果窗还会互相刷状态栏
+        if (_onEngineStatus is not null)
+        {
+            OcrService.Instance.StatusChanged -= _onEngineStatus;
+            _onEngineStatus = null;
+        }
         _cts?.Cancel();
         _cts?.Dispose();
+        _cts = null;
         _src.Dispose();
         base.OnFormClosed(e);
     }

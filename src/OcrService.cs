@@ -16,6 +16,9 @@ public sealed class OcrService : IDisposable
 
     // 引擎初始化互斥锁 (双重检查: 初始化只执行一次)
     private readonly object _gate = new();
+    // 推理串行闸门: 引擎内部已多线程, 两份识别并发只会互抢 CPU。
+    // 排队等待阶段可被取消, 提前关窗 / 连续截图的任务不会白跑一整轮
+    private readonly SemaphoreSlim _runGate = new(1, 1);
     // 懒加载的 OCR 引擎实例
     private PaddleOcrAll? _ocr;
 
@@ -30,7 +33,20 @@ public sealed class OcrService : IDisposable
     {
         var ocr = EnsureInitialized();
         cancellationToken.ThrowIfCancellationRequested();
-        return ocr.Run(pixels.AsSpan(), width, height, stride, ImagePixelFormat.Bgra32);
+
+        _runGate.Wait(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // 限制说明: SimdPaddleOCR 1.4.2 的 Run 没有 CancellationToken 重载,
+            // 单次推理本身无法中途打断; 能取消的是"排队等待"和"推理开始前",
+            // 已经跑完的结果由调用方按 token 丢弃
+            return ocr.Run(pixels.AsSpan(), width, height, stride, ImagePixelFormat.Bgra32);
+        }
+        finally
+        {
+            _runGate.Release();
+        }
     }
 
     /// <summary>

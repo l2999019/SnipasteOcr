@@ -54,13 +54,15 @@ internal static class Program
                     "SnipasteOCR - 热键提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
-            tray.ExitRequested += () => Environment.Exit(0);
+            // 退出只让消息循环结束: 硬调 Environment.Exit 会跳过 finally, OCR 引擎的 SIMD 内存就不会释放
+            bool exitRequested = false;
+            tray.ExitRequested += () => exitRequested = true;
 
-            while (true)
+            while (!exitRequested)
             {
                 try
                 {
-                    // 手动消息泵: 泵空消息队列, 空闲时睡 1ms (NativeAOT 下无 MessageLoop.Run)
+                    // 手动消息泵: 先把队列里的消息处理干净 (NativeAOT 下无 MessageLoop.Run)
                     while (User32.PeekMessage(out var msg, IntPtr.Zero, 0, 0, User32.PM_REMOVE))
                     {
                         if (msg.message == User32.WM_HOTKEY)
@@ -79,7 +81,11 @@ internal static class Program
                         User32.TranslateMessage(ref msg);
                         User32.DispatchMessage(ref msg);
                     }
-                    Thread.Sleep(1);
+                    // 队列空了就阻塞等消息, 有消息立刻被唤醒; 比每毫秒轮询一次省掉常驻 CPU 开销
+                    // MWMO_INPUTAVAILABLE 保证"进入等待前队列里已有消息"时不会漏掉
+                    if (!exitRequested)
+                        User32.MsgWaitForMultipleObjectsEx(
+                            0, IntPtr.Zero, User32.INFINITE, User32.QS_ALLINPUT, User32.MWMO_INPUTAVAILABLE);
                 }
                 catch
                 {
@@ -87,6 +93,9 @@ internal static class Program
                     Thread.Sleep(100);
                 }
             }
+
+            // 托盘菜单点了"退出"才会走到这里
+            return 0;
         }
         catch (Exception ex)
         {
